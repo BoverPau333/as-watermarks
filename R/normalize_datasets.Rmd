@@ -1,0 +1,119 @@
+---
+title: "AS · Normalización del dataset"
+output: html_document
+params:
+  project_dir: ".."
+---
+
+Guarda `normalize_datasets.Rmd` e `image_io.R` en `R/` y ejecuta el
+R Markdown con **Knit**. El parámetro `project_dir` apunta por defecto a la
+raíz del repositorio, un nivel por encima de `R/`.
+
+```r
+# Ejecutar una vez en la consola si faltan estos paquetes
+install.packages(c("rmarkdown", "magick", "png"))
+
+# Ejecutar desde la raíz del repositorio
+rmarkdown::render("R/normalize_datasets.Rmd")
+```
+
+El proceso recorre `data/raw/` y guarda un PNG de 8 bits y un canal por imagen.
+Corrige la orientación, usa fondo blanco cuando hay transparencia,
+convierte a gris, recorta el mayor cuadrado centrado y redimensiona con
+Lanczos a 512 × 512. En un archivo con varios cuadros usa el primero.
+
+Las subcarpetas se conservan. Por ejemplo, `data/raw/own/foto.jpg` genera
+`data/normalized/own/foto.jpg.png`. Conservar la extensión de origen permite
+distinguir `foto.jpg` de `foto.tiff`. El inventario relaciona cada resultado
+con su original y registra el recorte en píxeles.
+
+## Normalizar las imágenes
+
+```{r normalizar}
+raiz <- normalizePath(path.expand(params$project_dir), winslash = "/", mustWork = TRUE)
+source(file.path(raiz, "R", "image_io.R"), local = TRUE)
+
+raw <- file.path(raiz, "data", "raw")
+if (!dir.exists(raw)) {
+  stop("No existe data/raw/. Ejecuta primero import_datasets.Rmd.", call. = FALSE)
+}
+
+extensiones <- c(
+  "jpg", "jpeg", "png", "tif", "tiff", "bmp",
+  "webp", "heic", "heif", "avif", "gif"
+)
+archivos <- list.files(raw, recursive = TRUE)
+archivos <- archivos[tolower(tools::file_ext(archivos)) %in% extensiones]
+if (!length(archivos)) {
+  stop("No se encontraron imágenes en data/raw/.", call. = FALSE)
+}
+
+rutas_normalizadas <- paste0("data/normalized/", archivos, ".png")
+if (anyDuplicated(tolower(rutas_normalizadas))) {
+  stop("Hay rutas de salida que solo se distinguen por mayúsculas. Revisa los originales.",
+       call. = FALSE)
+}
+
+normalizar_archivo <- function(i) {
+  ruta_raw <- paste0("data/raw/", archivos[i])
+  ruta_normalizada <- rutas_normalizadas[i]
+  metadata <- tryCatch(
+    normalizar_imagen(file.path(raiz, ruta_raw), file.path(raiz, ruta_normalizada)),
+    error = function(error) error
+  )
+
+  correcto <- !inherits(metadata, "error")
+  data.frame(
+    origen = if (grepl("/", archivos[i], fixed = TRUE)) sub("/.*", "", archivos[i]) else "raw",
+    ruta_raw = ruta_raw,
+    ruta_normalizada = if (correcto) ruta_normalizada else NA_character_,
+    ancho_orientado = if (correcto) metadata$ancho_orientado else NA_integer_,
+    alto_orientado = if (correcto) metadata$alto_orientado else NA_integer_,
+    recorte_x = if (correcto) metadata$recorte_x else NA_integer_,
+    recorte_y = if (correcto) metadata$recorte_y else NA_integer_,
+    recorte_lado = if (correcto) metadata$recorte_lado else NA_integer_,
+    estado = if (correcto) "ok" else "error",
+    error = if (correcto) "" else conditionMessage(metadata)
+  )
+}
+
+inventario <- do.call(rbind, lapply(seq_along(archivos), normalizar_archivo))
+carpeta_manifiestos <- file.path(raiz, "manifests")
+dir.create(carpeta_manifiestos, recursive = TRUE, showWarnings = FALSE)
+write.csv(inventario, file.path(carpeta_manifiestos, "normalized_images.csv"),
+          row.names = FALSE, na = "")
+
+table(origen = inventario$origen, estado = inventario$estado)
+if (any(inventario$estado == "error")) {
+  warning("Algunas imágenes no se pudieron convertir. Consulta normalized_images.csv.",
+          call. = FALSE)
+}
+```
+
+## Leer y reconstruir una imagen desde la matriz
+
+Los métodos de marcado reciben una matriz de 512 filas por 512 columnas, con
+intensidades en el rango de 0 a 255. La función `guardar_matriz_gris()` permite
+exportar la matriz reconstruida por la transformada inversa. El cálculo de la
+inversa puede conservar decimales hasta el momento de guardar el PNG.
+
+```{r ida-y-vuelta}
+validas <- inventario$ruta_normalizada[inventario$estado == "ok"]
+if (length(validas)) {
+  matriz <- leer_matriz_gris(file.path(raiz, validas[1L]))
+  temporal <- tempfile(fileext = ".png")
+  guardar_matriz_gris(matriz, temporal)
+
+  stopifnot(
+    identical(dim(matriz), c(512L, 512L)),
+    identical(matriz, leer_matriz_gris(temporal))
+  )
+  unlink(temporal)
+  message("La matriz se ha guardado y recuperado sin cambios.")
+}
+```
+
+La reconstrucción se hace sobre la imagen normalizada. Para volver a la
+fotografía con su encuadre, resolución y color iniciales, se consulta el
+original de `data/raw/`. El recorte, el redimensionado y el paso a gris
+descartan información del original.
