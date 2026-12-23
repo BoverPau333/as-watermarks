@@ -1,0 +1,268 @@
+---
+title: "AS · Importación de imágenes originales"
+output: html_document
+params:
+  project_dir: "../"
+  drive_folder: ""
+  sipi_zip: ""
+---
+
+## Antes de ejecutar
+
+Guarda este archivo en la raíz de `as-watermark-robustness`. El parámetro
+`project_dir` indica dónde crear las carpetas. Su valor por defecto es la
+carpeta del R Markdown.
+
+Configura `drive_folder` desde **Knit with Parameters** en RStudio o en la
+cabecera de este documento. Puedes usar cualquiera de estas entradas.
+
+| Origen de las fotos | Ejemplo de valor |
+|---|---|
+| Enlace a una carpeta de Drive | https://drive.google.com/drive/folders/ID_DE_LA_CARPETA |
+| Ruta dentro de Mi unidad | AS/Fotos del grupo |
+| Carpeta de Drive sincronizada en tu equipo | /ruta/Google Drive/Mi unidad/AS/Fotos del grupo |
+
+Para usar un enlace o una ruta de Mi unidad, instala `googledrive` y autoriza
+una cuenta con acceso a la carpeta. La autorización se solicita en modo de
+solo lectura. Para una carpeta local sincronizada basta con `rmarkdown`.
+
+```r
+# Ejecutar una vez en la consola de R si faltan estos paquetes
+install.packages(c("rmarkdown", "googledrive"))
+
+# Ejemplo de ejecución desde la raíz del repositorio
+rmarkdown::render(
+  "import_datasets.Rmd",
+  params = list(
+    drive_folder = "https://drive.google.com/drive/folders/ID_DE_LA_CARPETA"
+  )
+)
+```
+
+Si `drive_folder` queda vacío, la ejecución importa solo USC-SIPI. El documento
+copia archivos originales y conserva las subcarpetas de las fotos del grupo.
+La normalización a 512 × 512 se hará en el siguiente paso.
+
+Si ya tenéis el ZIP oficial de USC-SIPI, indicad su ruta en `sipi_zip` para
+usarlo directamente.
+
+## Crear las carpetas del proyecto
+
+```{r carpetas}
+crear_carpeta <- function(ruta) {
+  if (!dir.exists(ruta) && !dir.create(ruta, recursive = TRUE)) {
+    stop("No se pudo crear la carpeta ", ruta, call. = FALSE)
+  }
+  invisible(ruta)
+}
+
+raiz <- path.expand(params$project_dir)
+
+rutas <- file.path(raiz, c(
+  "data/raw/usc_sipi",
+  "data/raw/own",
+  "data/raw/generated",
+  "data/normalized",
+  "data/watermarks",
+  "results"
+))
+invisible(lapply(rutas, crear_carpeta))
+
+destino_sipi <- file.path(raiz, "data", "raw", "usc_sipi")
+destino_propias <- file.path(raiz, "data", "raw", "own")
+
+es_imagen <- function(nombres) {
+  tolower(tools::file_ext(nombres)) %in% c(
+    "jpg", "jpeg", "png", "tif", "tiff", "bmp",
+    "webp", "heic", "heif", "avif", "gif"
+  )
+}
+
+copiar_imagen <- function(origen, destino) {
+  if (dir.exists(destino)) {
+    stop("Hay una carpeta donde debía escribirse el archivo ", destino, call. = FALSE)
+  }
+  if (file.exists(destino)) {
+    return(invisible(FALSE))
+  }
+
+  crear_carpeta(dirname(destino))
+  if (!file.copy(origen, destino, overwrite = FALSE)) {
+    stop("No se pudo copiar ", origen, " a ", destino, call. = FALSE)
+  }
+  invisible(TRUE)
+}
+```
+
+## Descargar USC-SIPI
+
+Se usa el ZIP oficial del volumen [Miscellaneous](https://sipi.usc.edu/database/database.php?volume=misc).
+Sus TIFF se guardan en `data/raw/usc_sipi/` con sus nombres originales.
+
+```{r usc-sipi}
+importar_usc_sipi <- function(destino, zip_local = "") {
+  url <- "https://sipi.usc.edu/database/misc.zip"
+  carpeta_temporal <- tempfile("usc-sipi-")
+  crear_carpeta(carpeta_temporal)
+  on.exit(unlink(carpeta_temporal, recursive = TRUE), add = TRUE)
+
+  archivo_zip <- path.expand(trimws(zip_local))
+  if (!nzchar(archivo_zip)) {
+    archivo_zip <- file.path(carpeta_temporal, "misc.zip")
+    metodo <- if (nzchar(Sys.which("curl"))) "curl" else "libcurl"
+    estado <- utils::download.file(
+      url, archivo_zip, method = metodo, mode = "wb", quiet = TRUE
+    )
+    if (estado != 0L) {
+      stop("No se pudo descargar el ZIP de USC-SIPI.", call. = FALSE)
+    }
+  } else if (!file.exists(archivo_zip) || dir.exists(archivo_zip)) {
+    stop("No se encontró el ZIP indicado en sipi_zip.", call. = FALSE)
+  }
+
+  entradas <- utils::unzip(archivo_zip, list = TRUE)$Name
+  # El ZIP oficial guarda cada TIFF en el directorio misc/.
+  entradas <- entradas[grepl("^misc/[A-Za-z0-9._-]+[.]tiff?$", entradas,
+                             ignore.case = TRUE)]
+  if (!length(entradas) || anyDuplicated(basename(entradas))) {
+    stop("El ZIP de USC-SIPI tiene una estructura inesperada.", call. = FALSE)
+  }
+
+  destinos <- file.path(destino, basename(entradas))
+  faltantes <- !file.exists(destinos) | dir.exists(destinos)
+  if (any(faltantes)) {
+    utils::unzip(archivo_zip, files = entradas[faltantes], exdir = carpeta_temporal)
+    nuevos <- vapply(which(faltantes), function(i) {
+      copiar_imagen(file.path(carpeta_temporal, entradas[i]), destinos[i])
+    }, logical(1))
+    return(sum(nuevos))
+  }
+  0L
+}
+
+nuevas_sipi <- importar_usc_sipi(destino_sipi, params$sipi_zip)
+```
+
+## Importar las fotografías del grupo
+
+Una carpeta local sincronizada se lee directamente. Para un enlace o una ruta
+dentro de Google Drive, el código usa `googledrive`. Los archivos que ya
+existen se conservan. Si quieres incorporar una foto actualizada con el mismo
+nombre, renómbrala en el origen o retira primero la copia local.
+
+```{r fotos-propias}
+importar_carpeta_local <- function(origen, destino) {
+  origen <- normalizePath(origen, winslash = "/", mustWork = TRUE)
+  destino <- normalizePath(destino, winslash = "/", mustWork = TRUE)
+  prefijo_origen <- paste0(sub("/+$", "", origen), "/")
+  prefijo_destino <- paste0(sub("/+$", "", destino), "/")
+  if (startsWith(prefijo_origen, prefijo_destino) ||
+      startsWith(prefijo_destino, prefijo_origen)) {
+    stop("La carpeta de origen y data/raw/own deben estar separadas.", call. = FALSE)
+  }
+
+  archivos <- list.files(origen, recursive = TRUE)
+  archivos <- archivos[es_imagen(archivos)]
+  sum(vapply(archivos, function(archivo) {
+    copiar_imagen(file.path(origen, archivo), file.path(destino, archivo))
+  }, logical(1)))
+}
+
+descargar_foto <- function(foto, destino) {
+  if (dir.exists(destino)) {
+    stop("Hay una carpeta donde debía escribirse el archivo ", destino, call. = FALSE)
+  }
+  if (file.exists(destino)) {
+    return(invisible(FALSE))
+  }
+
+  crear_carpeta(dirname(destino))
+  temporal <- tempfile("foto-", fileext = paste0(".", tools::file_ext(destino)))
+  on.exit(unlink(temporal), add = TRUE)
+  googledrive::drive_download(foto, path = temporal)
+  copiar_imagen(temporal, destino)
+}
+
+importar_fotos_drive <- function(origen, destino) {
+  if (!requireNamespace("googledrive", quietly = TRUE)) {
+    stop('Instala googledrive con install.packages("googledrive").', call. = FALSE)
+  }
+  if (!googledrive::drive_has_token()) {
+    googledrive::drive_auth(email = TRUE, scopes = "drive.readonly")
+  }
+
+  mime_carpeta <- "application/vnd.google-apps.folder"
+  if (startsWith(origen, "https://drive.google.com/")) {
+    carpeta <- googledrive::drive_get(id = origen)
+  } else {
+    ruta_drive <- paste0(sub("/+$", "", origen), "/")
+    carpeta <- googledrive::drive_get(path = ruta_drive)
+  }
+
+  if (nrow(carpeta) != 1L ||
+      !identical(carpeta$drive_resource[[1]]$mimeType, mime_carpeta)) {
+    stop("Drive debe devolver una sola carpeta. Usa su enlace directo.", call. = FALSE)
+  }
+
+  importar_subcarpeta <- function(carpeta, destino) {
+    elementos <- googledrive::drive_ls(carpeta)
+    tipos <- vapply(elementos$drive_resource, function(recurso) {
+      if (is.null(recurso$mimeType)) "" else recurso$mimeType
+    }, character(1))
+    es_carpeta <- tipos == mime_carpeta
+    es_foto <- es_imagen(elementos$name) & !startsWith(tipos, "application/vnd.google-apps.")
+    seleccion <- which(es_carpeta | es_foto)
+    nombres <- elementos$name[seleccion]
+
+    # Drive permite nombres repetidos dentro de la misma carpeta.
+    if (anyDuplicated(tolower(nombres))) {
+      stop("Hay nombres repetidos en la carpeta de Drive ", carpeta$name, call. = FALSE)
+    }
+    if (any(nombres %in% c("", ".", "..") |
+            grepl("/", nombres, fixed = TRUE) |
+            grepl("\\", nombres, fixed = TRUE))) {
+      stop("Hay un nombre de Drive que no se puede guardar como ruta local.", call. = FALSE)
+    }
+
+    sum(vapply(seleccion, function(i) {
+      ruta <- file.path(destino, elementos$name[i])
+      if (es_carpeta[i]) {
+        importar_subcarpeta(elementos[i, ], ruta)
+      } else {
+        descargar_foto(elementos[i, ], ruta)
+      }
+    }, numeric(1)))
+  }
+
+  importar_subcarpeta(carpeta, destino)
+}
+drive_folder <- "https://drive.google.com/drive/folders/1EM_2XUdeVBROW4PmfZK1stnd2fC5B0VV"
+origen_fotos <- path.expand(trimws(drive_folder))
+nuevas_propias <- 0L
+if (!nzchar(origen_fotos)) {
+  message("Fotos del grupo pendientes. Indica una carpeta en drive_folder.")
+} else if (dir.exists(origen_fotos)) {
+  nuevas_propias <- importar_carpeta_local(origen_fotos, destino_propias)
+} else if (grepl("^(/|[A-Za-z]:|[.])", origen_fotos)) {
+  stop("No existe la carpeta local ", origen_fotos, call. = FALSE)
+} else {
+  nuevas_propias <- importar_fotos_drive(origen_fotos, destino_propias)
+}
+```
+
+## Resumen
+
+```{r resumen}
+contar_imagenes <- function(ruta) {
+  sum(es_imagen(list.files(ruta, recursive = TRUE)))
+}
+
+resumen <- data.frame(
+  origen = c("USC-SIPI", "Fotografías del grupo"),
+  carpeta = c(destino_sipi, destino_propias),
+  archivos_nuevos = c(nuevas_sipi, nuevas_propias),
+  total_en_carpeta = c(contar_imagenes(destino_sipi), contar_imagenes(destino_propias))
+)
+
+knitr::kable(resumen)
+```
